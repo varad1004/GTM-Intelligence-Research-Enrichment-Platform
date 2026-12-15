@@ -1,4 +1,4 @@
-# Outmate.ai — Evidence-Backed B2B GTM Research & Enrichment Workspace
+# GTM Intelligence Research & Enrichment Platform
 
 A compact, reliable, evidence-backed B2B company research and enrichment workspace built for the Outmate.ai AI Engineer Intern assessment.
 
