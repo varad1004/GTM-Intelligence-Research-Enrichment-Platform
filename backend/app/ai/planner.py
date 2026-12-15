@@ -415,6 +415,8 @@ class ResearchPlanner:
                 allow_fallback_on_llm_error,
             )
             if not allow_fallback_on_llm_error:
+                if isinstance(exc, LLMClientError):
+                    raise exc
                 raise MalformedLLMOutputError(
                     "malformed_model_output",
                     f"LLM plan failed strict schema validation ({type(exc).__name__}).",

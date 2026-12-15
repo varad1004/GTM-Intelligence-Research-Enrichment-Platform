@@ -155,6 +155,8 @@ def upsert_normalized_results(db: Session, exec_result: ExecutionResult) -> list
             safe_source = _validate_source_identifier(norm_e.source_url_or_id, norm_e.is_demo)
             observed_val = norm_e.observed_value.strip() if norm_e.observed_value else "Not available"
             status = norm_e.status
+            if norm_e.is_demo and status not in {"conflicting", "insufficient", "stale"}:
+                status = "demo"
             conflict_group = norm_e.conflict_group
 
             # Preserve conflicting source observations instead of overwriting earlier records
@@ -219,7 +221,12 @@ def analyze_entity_provenance(
         retrieved_utc = _ensure_utc(e.retrieved_at)
         age_days = max(0, (ref_utc - retrieved_utc).days)
         is_stale = (e.status == "stale") or (age_days > STALE_EVIDENCE_THRESHOLD_DAYS)
-        effective_status = "stale" if (is_stale and e.status == "verified") else e.status
+        if is_stale:
+            effective_status = "stale"
+        elif e.is_demo and e.status not in {"conflicting", "insufficient"}:
+            effective_status = "demo"
+        else:
+            effective_status = e.status
 
         item = EvidenceItemOut(
             id=e.id,
@@ -282,8 +289,12 @@ def analyze_entity_provenance(
             claim_coverage[claim] = "stale"
         elif all(i.status == "observed" for i in group):
             claim_coverage[claim] = "observed"
-        else:
+        elif all(i.status == "demo" for i in group):
+            claim_coverage[claim] = "demo"
+        elif all(i.status == "verified" and not i.is_demo for i in group):
             claim_coverage[claim] = "verified"
+        else:
+            claim_coverage[claim] = "unverified"
 
     missing_claims = [
         claim
@@ -305,10 +316,14 @@ def analyze_entity_provenance(
         overall = "partial"
     elif has_stale:
         overall = "stale"
+    elif all(i.status == "demo" or i.is_demo for i in items):
+        overall = "demo"
     elif all(i.status == "observed" for i in items):
         overall = "observed"
-    else:
+    elif all(i.status == "verified" and not i.is_demo for i in items):
         overall = "verified"
+    else:
+        overall = "unverified"
 
     return ProvenanceAnalysis(
         overall_status=overall,

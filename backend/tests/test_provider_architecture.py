@@ -5,7 +5,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import Settings
+from app.ai.llm_client import HttpLLMClient, get_llm_client
 from app.database.base import Base
+from app.models import Company
 from app.tools.base import AccountSearchInput
 from app.tools.demo_adapter import DemoDataAdapter
 from app.tools.provider_factory import get_data_provider
@@ -71,3 +73,50 @@ def test_demo_and_live_adapters_implement_the_shared_interface(db) -> None:
     assert hasattr(live, "person_discovery")
     assert hasattr(live, "evidence_fetch")
     assert hasattr(live, "run_enrichment")
+
+
+def test_gemini_selection_is_independent_of_demo_or_live_research_provider() -> None:
+    clients = [
+        get_llm_client(
+            Settings(
+                demo_mode=False,
+                data_provider=provider,
+                llm_provider="gemini",
+                llm_api_key="gemini-test-key",
+            )
+        )
+        for provider in ("demo", "live")
+    ]
+
+    assert all(isinstance(client, HttpLLMClient) for client in clients)
+    assert [client.provider for client in clients] == ["gemini", "gemini"]
+
+
+def test_demo_provider_excludes_live_company_rows(db) -> None:
+    db.add_all(
+        [
+            Company(
+                id="cmp_demo_boundary",
+                name="Demo Boundary Company",
+                country="India",
+                industry="B2B SaaS",
+                is_demo=True,
+                data_origin="demo",
+            ),
+            Company(
+                id="cmp_live_boundary",
+                name="Live Boundary Company",
+                country="India",
+                industry="B2B SaaS",
+                is_demo=False,
+                data_origin="tavily_live",
+            ),
+        ]
+    )
+    db.flush()
+
+    output = DemoDataAdapter(db).account_search(
+        AccountSearchInput(geography=["India"], industries=["B2B SaaS"], limit=5)
+    )
+
+    assert [company.id for company in output.companies] == ["cmp_demo_boundary"]

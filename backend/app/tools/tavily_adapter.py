@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.core.config import Settings
+from app.core.provider_status import mark_initialized
 from app.tools.base import (
     AccountSearchInput,
     AccountSearchOutput,
@@ -43,6 +44,7 @@ class TavilyLiveAdapter(DataProviderAdapter):
         http_client: httpx.Client | None = None,
     ) -> None:
         self.settings = settings
+        mark_initialized("tavily", configured=settings.is_tavily_configured)
         self._search_count = 0
         self._cache: dict[str, dict] = {}
         self._cache_times: dict[str, float] = {}

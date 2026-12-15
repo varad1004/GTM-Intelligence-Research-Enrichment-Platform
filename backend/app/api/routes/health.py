@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.database.session import get_db
 from app.models import Company
+from app.ai.llm_client import get_llm_client
+from app.core.provider_status import get_provider_state
 
 router = APIRouter(tags=["health"])
 
@@ -25,8 +27,16 @@ class HealthResponse(BaseModel):
     demo_mode: bool
     data_provider: str
     tavily_configured: bool
+    tavily_initialized: bool
+    tavily_tested: bool
+    tavily_last_test_succeeded: bool | None
+    tavily_last_error_category: str | None
     llm_provider: str
     llm_configured: bool
+    llm_initialized: bool
+    llm_tested: bool
+    llm_last_test_succeeded: bool | None
+    llm_last_error_category: str | None
     database_dialect: str
     database_configured: bool
     database_reachable: bool
@@ -51,21 +61,36 @@ def get_health(
         db_reachable = False
         demo_count = 0
 
+    # Construct/configure provider clients only; health checks never spend credits or imply connectivity.
+    get_llm_client(settings)
+    llm_state = get_provider_state("gemini")
+    tavily_state = get_provider_state("tavily")
+
     return HealthResponse(
         status="healthy",
         app_name=settings.app_name,
         environment=settings.app_env,
         version=settings.app_version,
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
-        demo_mode=settings.effective_demo_mode,
+        demo_mode=settings.demo_mode,
         data_provider=settings.normalized_data_provider,
         tavily_configured=settings.is_tavily_configured,
         llm_provider=(
-            settings.llm_provider
-            if settings.is_llm_configured and not (settings.effective_demo_mode or settings.demo_mode)
-            else "demo-fallback"
+            "demo-fallback"
+            if settings.demo_mode
+            else settings.llm_provider.strip().lower()
+            if settings.is_llm_configured
+            else "unconfigured"
         ),
         llm_configured=settings.is_llm_configured,
+        llm_initialized=llm_state["initialized"],
+        llm_tested=llm_state["tested"],
+        llm_last_test_succeeded=llm_state["last_test_succeeded"],
+        llm_last_error_category=llm_state["last_error_category"],
+        tavily_initialized=tavily_state["initialized"],
+        tavily_tested=tavily_state["tested"],
+        tavily_last_test_succeeded=tavily_state["last_test_succeeded"],
+        tavily_last_error_category=tavily_state["last_error_category"],
         database_dialect=settings.database_dialect,
         database_configured=bool(settings.database_url.strip()),
         database_reachable=db_reachable,

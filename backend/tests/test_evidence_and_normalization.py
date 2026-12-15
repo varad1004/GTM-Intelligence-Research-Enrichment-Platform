@@ -249,6 +249,11 @@ def test_grounded_synthesis_on_research_results_cites_evidence_and_gaps(tmp_path
     by_id = {item["id"]: item for item in results["items"]}
 
     satpura = by_id["cmp_demo_007"]
+    kaveri = by_id["cmp_demo_001"]
+    assert kaveri["is_demo"] is True
+    assert kaveri["evidence_status"] == "demo"
+    assert all(claim["status"] != "verified" for claim in kaveri["grounded_claims"])
+    assert any("demo data" in claim["value"].lower() for claim in kaveri["grounded_claims"])
     assert satpura["employee_range"] == "Not available"
     assert "employee_range" in satpura["missing_claims"]
     emp_claim = next(c for c in satpura["grounded_claims"] if c["claim"] == "employee_range")

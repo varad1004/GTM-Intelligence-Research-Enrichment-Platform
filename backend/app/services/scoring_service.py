@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import select
@@ -30,7 +30,7 @@ from app.schemas.api import (
 class ScoringConfig:
     """Single authoritative configuration for deterministic ICP-fit scoring."""
 
-    formula_version: str = "v1.0"
+    formula_version: str = "v1.1"
     score_type: str = "icp_fit"
     weights: dict[str, float] = field(
         default_factory=lambda: {
@@ -43,9 +43,10 @@ class ScoringConfig:
     stale_evidence_days: int = 180
     stale_multiplier: float = 0.80
     conflict_multiplier: float = 0.40
+    observed_multiplier: float = 0.70
     missing_input_policy: str = (
         "Missing inputs receive 0 points (never awarded full credit). "
-        "Conflicting observations receive 40% partial credit; stale evidence (>180 days) receives 80%."
+        "Conflicting observations receive 40%; stale evidence (>180 days) receives 80%; observed/unverified evidence receives 70%."
     )
 
     def __post_init__(self) -> None:
@@ -65,6 +66,8 @@ class ScoringConfig:
             raise ValueError("stale_multiplier must be between 0.0 and 1.0.")
         if not (0.0 <= self.conflict_multiplier <= 1.0):
             raise ValueError("conflict_multiplier must be between 0.0 and 1.0.")
+        if not (0.0 <= self.observed_multiplier <= 1.0):
+            raise ValueError("observed_multiplier must be between 0.0 and 1.0.")
 
     @property
     def max_possible_score(self) -> float:
@@ -142,6 +145,37 @@ def normalize_signals(signals: list[Signal]) -> tuple[list[NormalizedSignalDetai
     return details, round(pos_total, 4), round(neg_total, 4)
 
 
+def _evidence_quality(
+    evidence_items: list[Evidence], config: ScoringConfig
+) -> tuple[float, str]:
+    """Return a conservative, deterministic evidence multiplier and quality label."""
+    if not evidence_items:
+        return 0.0, "missing_evidence"
+    if any(item.status == "conflicting" for item in evidence_items):
+        return config.conflict_multiplier, "conflicting"
+    now = utc_now()
+    stale_items = []
+    for item in evidence_items:
+        retrieved_at = item.retrieved_at
+        if retrieved_at.tzinfo is None:
+            retrieved_at = retrieved_at.replace(tzinfo=timezone.utc)
+        stale_items.append(
+            item.status == "stale"
+            or (now - retrieved_at.astimezone(timezone.utc)).days > config.stale_evidence_days
+        )
+    if any(stale_items):
+        return config.stale_multiplier, "stale"
+    if all(item.status == "insufficient" for item in evidence_items):
+        return 0.0, "insufficient"
+    if all(item.is_demo for item in evidence_items):
+        return 1.0, "demo"
+    if all(item.status == "verified" and not item.is_demo for item in evidence_items):
+        return 1.0, "verified"
+    if all(item.status == "observed" and not item.is_demo for item in evidence_items):
+        return config.observed_multiplier, "observed"
+    return config.observed_multiplier, "unverified"
+
+
 def calculate_icp_score(
     company: Company,
     signals: list[Signal],
@@ -165,13 +199,15 @@ def calculate_icp_score(
     emp_evs = [e for e in evidence_items if e.claim_field == "employee_range"]
     emp_ev_ids = [e.id for e in emp_evs]
     has_emp_conflict = any(e.status == "conflicting" for e in emp_evs)
-    has_emp_stale = bool(emp_evs) and all(e.status == "stale" for e in emp_evs)
+    emp_quality, emp_quality_label = _evidence_quality(emp_evs, config)
+    has_emp_stale = emp_quality_label == "stale"
 
-    if company.employee_min is None or company.employee_max is None:
+    if company.employee_min is None or company.employee_max is None or emp_quality == 0:
         emp_pts = 0.0
         emp_status = "missing"
-        missing_inputs.append("employee_range")
-        emp_rationale = "Employee count is unavailable (insufficient evidence); 0 points awarded."
+        missing_input = "employee_range" if company.employee_min is None or company.employee_max is None else "employee_range_evidence"
+        missing_inputs.append(missing_input)
+        emp_rationale = "Employee count or supporting evidence is unavailable; 0 points awarded."
     elif has_emp_conflict:
         emp_pts = round(emp_max_pts * config.conflict_multiplier, 1)
         emp_status = "conflicting"
@@ -207,12 +243,14 @@ def calculate_icp_score(
             emp_rationale = (
                 f"{company.employee_range_label} is outside target {filters.employee_min}-{filters.employee_max}."
             )
-        emp_pts = round(base_pts * (config.stale_multiplier if has_emp_stale else 1.0), 1)
+        emp_pts = round(base_pts * emp_quality, 1)
+        if emp_quality_label not in {"verified", "stale"}:
+            emp_status = f"{emp_quality_label}_{emp_status}"
     else:
         base_pts = round(emp_max_pts * 0.65, 1)
-        emp_pts = round(base_pts * (config.stale_multiplier if has_emp_stale else 1.0), 1)
-        emp_status = "neutral"
-        emp_rationale = f"Observed range {company.employee_range_label} (no strict headcount filter)."
+        emp_pts = round(base_pts * emp_quality, 1)
+        emp_status = "stale_neutral" if has_emp_stale else f"{emp_quality_label}_neutral"
+        emp_rationale = f"Observed range {company.employee_range_label} (no strict headcount filter; evidence quality: {emp_quality_label})."
 
     factors.append(
         ScoreFactorOut(
@@ -230,15 +268,20 @@ def calculate_icp_score(
     geo_max_pts = weights["geography"]
     loc_evs = [e for e in evidence_items if e.claim_field == "location"]
     loc_ev_ids = [e.id for e in loc_evs]
-    has_geo_stale = bool(loc_evs) and all(e.status == "stale" for e in loc_evs)
+    geo_quality, geo_quality_label = _evidence_quality(loc_evs, config)
+    has_geo_stale = geo_quality_label == "stale"
 
-    if not company.country:
+    if not company.country or geo_quality == 0:
         geo_pts, geo_status = 0.0, "missing"
-        missing_inputs.append("geography")
-        geo_rationale = "Country/location is missing; 0 points awarded."
+        missing_inputs.append("geography" if not company.country else "geography_evidence")
+        geo_rationale = "Country/location or supporting evidence is missing; 0 points awarded."
+    elif any(e.status == "conflicting" for e in loc_evs):
+        geo_pts = round(geo_max_pts * config.conflict_multiplier, 1)
+        geo_status = "conflicting"
+        geo_rationale = f"Conflicting location evidence; penalized to {geo_pts}/{geo_max_pts} points."
     elif not filters.geography or company.country.lower() in {g.lower() for g in filters.geography}:
-        geo_pts = round(geo_max_pts * (config.stale_multiplier if has_geo_stale else 1.0), 1)
-        geo_status = "stale_match" if has_geo_stale else "matched"
+        geo_pts = round(geo_max_pts * geo_quality, 1)
+        geo_status = f"{geo_quality_label}_match" if geo_quality_label not in {"verified", "stale"} else "stale_match" if has_geo_stale else "matched"
         geo_rationale = (
             f"Country '{company.country}' matches target geography"
             + (" (discounted 20% due to stale evidence)." if has_geo_stale else ".")
@@ -265,11 +308,15 @@ def calculate_icp_score(
     ind_max_pts = weights["industry"]
     ind_evs = [e for e in evidence_items if e.claim_field == "industry"]
     ind_ev_ids = [e.id for e in ind_evs]
+    ind_quality, ind_quality_label = _evidence_quality(ind_evs, config)
 
-    if not company.industry:
+    if not company.industry or ind_quality == 0:
         ind_pts, ind_status = 0.0, "missing"
-        missing_inputs.append("industry")
-        ind_rationale = "Industry is missing; 0 points awarded."
+        missing_inputs.append("industry" if not company.industry else "industry_evidence")
+        ind_rationale = "Industry or supporting evidence is missing; 0 points awarded."
+    elif any(e.status == "conflicting" for e in ind_evs):
+        ind_pts, ind_status = round(ind_max_pts * config.conflict_multiplier, 1), "conflicting"
+        ind_rationale = f"Conflicting industry evidence; penalized to {ind_pts}/{ind_max_pts} points."
     else:
         target_inds = {i.lower() for i in filters.industries}
         exact_match = (not target_inds) or (company.industry.lower() in target_inds)
@@ -279,10 +326,10 @@ def calculate_icp_score(
             and company.business_model == "B2B SaaS"
         )
         if exact_match:
-            ind_pts, ind_status = ind_max_pts, "matched"
+            ind_pts, ind_status = round(ind_max_pts * ind_quality, 1), "matched"
             ind_rationale = f"Industry '{company.industry}' matches target category."
         elif model_partial:
-            ind_pts, ind_status = round(ind_max_pts * 0.60, 1), "partial"
+            ind_pts, ind_status = round(ind_max_pts * 0.60 * ind_quality, 1), "partial"
             ind_rationale = (
                 f"Industry '{company.industry}' is adjacent, with B2B SaaS business model."
             )
@@ -291,6 +338,10 @@ def calculate_icp_score(
             ind_rationale = (
                 f"Industry '{company.industry}' is outside {', '.join(filters.industries)}."
             )
+        if ind_quality_label == "stale":
+            ind_status = f"stale_{ind_status}"
+        elif ind_quality_label not in {"verified"}:
+            ind_status = f"{ind_quality_label}_{ind_status}"
 
     factors.append(
         ScoreFactorOut(
@@ -327,6 +378,18 @@ def calculate_icp_score(
             f"Normalized {len(signals)} signal(s) by strength, freshness & reliability: "
             f"positive={pos_sum:.2f}, negative={neg_sum:.2f}."
         )
+
+        signal_evidence = [e for e in evidence_items if e.id in sig_ev_ids]
+        signal_quality, signal_quality_label = _evidence_quality(signal_evidence, config)
+        if signal_quality == 0:
+            sig_pts, sig_status = 0.0, "missing_evidence"
+            missing_inputs.append("signals_evidence")
+            sig_rationale = "Signal records lack supporting evidence; 0 points awarded."
+        else:
+            sig_pts = round(sig_pts * signal_quality, 1)
+            if signal_quality_label not in {"verified", "stale"}:
+                sig_status = f"{signal_quality_label}_{sig_status}"
+            sig_rationale += f" Evidence quality adjustment: {signal_quality_label}."
 
     factors.append(
         ScoreFactorOut(
@@ -421,7 +484,11 @@ def get_company_score_response(
     )
     if latest is not None:
         factors = [ScoreFactorOut(**f) for f in latest.factor_breakdown_json]
-        missing = [f.factor for f in factors if f.status == "missing"]
+        missing = [
+            f.factor
+            for f in factors
+            if f.status == "missing" or f.status.endswith("_evidence")
+        ]
         return EntityScoreResponse(
             entity_id=company.id,
             entity_name=company.name,

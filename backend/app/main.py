@@ -6,8 +6,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlalchemy import func, select
-
 from app.api.routes.enrichments import router as enrichments_router
 from app.api.routes.entities import router as entities_router
 from app.api.routes.export import router as export_router
@@ -17,19 +15,15 @@ from app.core.config import get_settings
 from app.core.errors import register_exception_handlers
 from app.database.seed import seed_demo_data
 from app.database.session import SessionLocal, init_db
-from app.models import Company
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Initialize database schema and ensure demo corpus is seeded in demo mode."""
+    """Initialize schema and ensure selectable demo records exist in any runtime mode."""
     settings = get_settings()
     init_db()
-    if settings.effective_demo_mode:
-        with SessionLocal() as db:
-            count = db.scalar(select(func.count()).select_from(Company)) or 0
-            if count == 0:
-                seed_demo_data(db)
+    with SessionLocal() as db:
+        seed_demo_data(db)
     yield
 
 

@@ -130,7 +130,8 @@ def test_relationships_and_edge_case_evidence_preserved(tmp_path: Path) -> None:
         assert brahma is not None
         corroborated = [e for e in brahma.evidence_records if e.claim_field == "employee_range"]
         assert len(corroborated) == 2
-        assert all(e.status == "verified" for e in corroborated)
+        assert all(e.status == "demo" for e in corroborated)
+        assert all(e.is_demo is True for e in corroborated)
 
     engine.dispose()
 

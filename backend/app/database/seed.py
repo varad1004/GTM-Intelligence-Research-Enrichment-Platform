@@ -2317,6 +2317,8 @@ def seed_demo_data(db: Session) -> dict[str, int]:
 
     for row in DEMO_EVIDENCE:
         payload = {**row, "is_demo": True}
+        if payload["status"] == "verified":
+            payload["status"] = "demo"
         if _upsert_by_id(db, Evidence, payload):
             counts["inserted"] += 1
 

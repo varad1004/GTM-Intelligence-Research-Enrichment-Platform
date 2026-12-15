@@ -33,7 +33,9 @@ class DemoDataAdapter(DataProviderAdapter):
         self.db = db
 
     def account_search(self, params: AccountSearchInput) -> AccountSearchOutput:
-        rows = self.db.scalars(select(Company).order_by(Company.id.asc())).all()
+        rows = self.db.scalars(
+            select(Company).where(Company.is_demo.is_(True)).order_by(Company.id.asc())
+        ).all()
         matched: list[NormalizedCompany] = []
 
         for c in rows:
@@ -91,7 +93,7 @@ class DemoDataAdapter(DataProviderAdapter):
 
         people = self.db.scalars(
             select(Person)
-            .where(Person.company_id.in_(params.company_ids))
+            .where(Person.company_id.in_(params.company_ids), Person.is_demo.is_(True))
             .order_by(Person.is_decision_maker.desc(), Person.id.asc())
         ).all()
 
@@ -139,7 +141,7 @@ class DemoDataAdapter(DataProviderAdapter):
 
         rows = self.db.scalars(
             select(Evidence)
-            .where(Evidence.company_id.in_(params.company_ids))
+            .where(Evidence.company_id.in_(params.company_ids), Evidence.is_demo.is_(True))
             .order_by(Evidence.claim_field.asc(), Evidence.retrieved_at.desc())
         ).all()
 

@@ -65,6 +65,15 @@ def synthesize_company_claims(
                     evidence_ids=ev_ids,
                 )
             )
+        elif cov_status == "demo":
+            claims.append(
+                GroundedClaimOut(
+                    claim=field_name,
+                    value=f"{display_val} (demo data; not independently verified)",
+                    status="demo",
+                    evidence_ids=ev_ids,
+                )
+            )
         elif cov_status == "observed":
             claims.append(
                 GroundedClaimOut(
@@ -74,7 +83,7 @@ def synthesize_company_claims(
                     evidence_ids=ev_ids,
                 )
             )
-        else:
+        elif cov_status == "verified":
             claims.append(
                 GroundedClaimOut(
                     claim=field_name,
@@ -83,16 +92,43 @@ def synthesize_company_claims(
                     evidence_ids=ev_ids,
                 )
             )
+        else:
+            claims.append(
+                GroundedClaimOut(
+                    claim=field_name,
+                    value=f"{display_val} (unverified)",
+                    status="unverified",
+                    evidence_ids=ev_ids,
+                )
+            )
 
     # Decision-maker claim grounded in Person records and any decision_maker evidence
     dm_evs = by_field.get("decision_maker", [])
     if people:
         lead = people[0]
+        decision_status = (
+            "conflicting"
+            if any(e.status == "conflicting" for e in dm_evs)
+            else "demo"
+            if lead.is_demo
+            else "verified"
+            if dm_evs and all(e.status == "verified" and not e.is_demo for e in dm_evs)
+            else "observed"
+            if dm_evs
+            else "observed_unlinked"
+        )
         claims.append(
             GroundedClaimOut(
                 claim="decision_maker",
-                value=f"{lead.full_name} — {lead.role_title}",
-                status="verified" if dm_evs else "observed_unlinked",
+                value=(
+                    "Conflicting observations: "
+                    + " vs ".join(dict.fromkeys(e.observed_value for e in dm_evs))
+                    if decision_status == "conflicting"
+                    else f"{lead.full_name} — {lead.role_title} (demo data)"
+                    if decision_status == "demo"
+                    else f"{lead.full_name} — {lead.role_title}"
+                ),
+                status=decision_status,
                 evidence_ids=[e.id for e in dm_evs],
             )
         )

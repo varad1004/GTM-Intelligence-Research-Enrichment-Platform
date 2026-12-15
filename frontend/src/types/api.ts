@@ -7,8 +7,16 @@ export interface HealthStatus {
   demo_mode: boolean;
   data_provider: 'demo' | 'live';
   tavily_configured: boolean;
+  tavily_initialized: boolean;
+  tavily_tested: boolean;
+  tavily_last_test_succeeded: boolean | null;
+  tavily_last_error_category: string | null;
   llm_provider: string;
   llm_configured: boolean;
+  llm_initialized: boolean;
+  llm_tested: boolean;
+  llm_last_test_succeeded: boolean | null;
+  llm_last_error_category: string | null;
   database_dialect: string;
   database_configured: boolean;
   database_reachable?: boolean;

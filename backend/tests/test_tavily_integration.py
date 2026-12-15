@@ -3,8 +3,13 @@
 import httpx
 import json
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
 
-from app.core.config import Settings
+from app.ai.llm_client import BaseLLMClient
+from app.core.config import Settings, get_settings
+from app.database.session import build_engine, get_db, init_db
+from app.main import create_app
 from app.tools.base import (
     AccountSearchInput,
     EvidenceFetchInput,
@@ -14,6 +19,7 @@ from app.tools.base import (
 )
 from app.tools.tavily_adapter import TavilyLiveAdapter
 from app.tools.tavily_client import TavilySearchClient
+from app.services import research_first_pass as research_service
 
 
 def test_successful_search_normalizes_company_and_source() -> None:
@@ -123,6 +129,113 @@ def test_timeout_is_transient_and_bounded() -> None:
         tavily.search("test")
     assert exc.value.category == "timeout"
     assert calls == 2
+
+
+def test_live_research_route_executes_tavily_without_demo_fallback(monkeypatch, tmp_path) -> None:
+    """Exercise the complete research path with a mocked Tavily API, not demo records."""
+    plan = {
+        "objective": "Find B2B SaaS companies in India",
+        "filters": {"geography": ["India"], "industries": ["B2B SaaS"]},
+        "target_company_count": 2,
+        "person_roles": ["CEO"],
+        "required_evidence": ["company_identity", "employee_range", "industry", "location"],
+        "operations": ["account_search", "person_discovery", "evidence_fetch"],
+        "status": "ready",
+        "clarification_questions": [],
+    }
+
+    class PlannerClient(BaseLLMClient):
+        def generate_plan_json(self, *, prompt, max_companies, allowed_operations):
+            return json.dumps(plan)
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.url == "https://api.tavily.com/search"
+        assert request.headers["authorization"] == "Bearer tavily-test-key"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Northstar Systems | Official Company",
+                        "url": "https://northstar.example/about",
+                        "content": (
+                            "Northstar Systems is a B2B SaaS company in India with 200-500 employees. "
+                            "Aarav Mehta is the CEO."
+                        ),
+                        "score": 0.88,
+                    }
+                ]
+            },
+        )
+
+    engine = build_engine(f"sqlite:///{tmp_path / 'live_research.db'}")
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    settings = Settings(
+        app_env="test",
+        demo_mode=False,
+        data_provider="demo",
+        llm_provider="gemini",
+        llm_api_key="gemini-test-key",
+        tavily_api_key="tavily-test-key",
+        max_candidate_companies=5,
+    )
+    monkeypatch.setattr(research_service, "get_llm_client", lambda _: PlannerClient())
+    monkeypatch.setattr(
+        research_service,
+        "get_data_provider",
+        lambda db, effective: TavilyLiveAdapter(
+            effective,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        ),
+    )
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    def override_get_db():
+        db = factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+    response = client.post(
+        "/api/research",
+        json={
+            "prompt": "Find B2B SaaS companies in India with 100-1000 employees",
+            "max_companies": 2,
+            "data_provider": "live",
+        },
+    )
+
+    assert response.status_code == 201
+    job = response.json()
+    assert job["is_demo"] is False
+    assert job["status"] == "completed"
+    assert calls == 2  # One account search and one leadership search.
+    results = client.get(f"/api/research/{job['id']}/results?page=1&page_size=5").json()
+    assert len(results["items"]) == 1
+    item = results["items"][0]
+    assert item["is_demo"] is False
+    assert item["name"] == "Northstar Systems"
+    assert item["relevant_contact"].startswith("Aarav Mehta")
+    evidence = client.get(f"/api/entities/{item['id']}/evidence").json()
+    assert evidence["is_demo"] is False
+    assert all(record["source_url_or_id"].startswith("https://northstar.example/") for record in evidence["evidence"])
+    assert all(record["status"] != "verified" for record in evidence["evidence"])
+    assert all(record["source_name"] for record in evidence["evidence"])
+    assert all(record["retrieved_at"] for record in evidence["evidence"])
+    assert any("B2B SaaS company" in record["supporting_excerpt"] for record in evidence["evidence"] if record["supporting_excerpt"])
+    assert evidence["claim_coverage"]["company_identity"] == "observed"
+
+    engine.dispose()
 
 
 def test_empty_search_results_are_preserved() -> None:

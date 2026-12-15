@@ -34,7 +34,7 @@ def test_health_endpoint_returns_structured_status() -> None:
     assert payload["status"] == "healthy"
     assert payload["app_name"] == "Outmate GTM Research Workspace"
     assert payload["environment"] == "development"
-    assert payload["demo_mode"] == get_settings().effective_demo_mode
+    assert payload["demo_mode"] == get_settings().demo_mode
     assert payload["database_dialect"] in {"sqlite", "postgresql", "other"}
     assert payload["database_configured"] is True
     assert "timestamp_utc" in payload
@@ -69,3 +69,60 @@ def test_health_endpoint_does_not_expose_secrets() -> None:
     assert payload["llm_configured"] is True
     assert payload["llm_provider"] == "openai"
     assert payload["database_dialect"] == "postgresql"
+
+
+def test_production_settings_ignore_local_dotenv(monkeypatch) -> None:
+    """Production must use process environment/defaults, not repository dotenv files."""
+    monkeypatch.setenv("APP_ENV", "production")
+    for name in ("DATA_PROVIDER", "DEMO_MODE", "LLM_PROVIDER", "LLM_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+        assert settings.app_env == "production"
+        assert settings.data_provider == "live"
+        assert settings.demo_mode is False
+        assert settings.llm_provider == "none"
+        assert settings.llm_api_key == ""
+    finally:
+        get_settings.cache_clear()
+
+
+def test_render_settings_ignore_local_dotenv_without_app_env(monkeypatch) -> None:
+    """The platform marker protects production from local dotenv when APP_ENV is omitted."""
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("DATA_PROVIDER", raising=False)
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+        assert settings.app_env == "production"
+        assert settings.data_provider == "live"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_health_separates_research_provider_from_llm_mode() -> None:
+    """Selecting Demo Data must not turn a configured Gemini planner into fallback."""
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        app_env="production",
+        data_provider="demo",
+        demo_mode=False,
+        llm_provider="gemini",
+        llm_api_key="health-test-key",
+        tavily_api_key="tavily-test-key",
+    )
+    response = TestClient(app).get("/api/health")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["demo_mode"] is False
+    assert payload["data_provider"] == "demo"
+    assert payload["llm_provider"] == "gemini"
+    assert payload["llm_configured"] is True
+    assert payload["llm_initialized"] is True
+    assert payload["llm_tested"] is False
+    assert payload["tavily_configured"] is True
+    assert payload["tavily_tested"] is False
+    assert "health-test-key" not in response.text

@@ -1,15 +1,18 @@
 """Phase 6 unit and API tests for deterministic ICP scoring and signal normalization."""
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
+from app.core.config import Settings, get_settings
 from app.database.seed import seed_demo_data
 from app.database.session import build_engine, get_db, init_db
 from app.main import create_app
-from app.models import Company, Signal
+from app.models import Company, Evidence, Score, Signal
 from app.schemas.api import ResearchPlanFilters
 from app.services.scoring_service import (
     ScoringConfig,
@@ -71,6 +74,105 @@ def test_missing_inputs_never_receive_positive_or_full_credit(tmp_path: Path) ->
     blank_score = calculate_icp_score(blank, [], [], filters)
     assert blank_score.total_score == 0.0
     assert set(blank_score.missing_inputs) == {"employee_range", "geography", "industry", "signals"}
+
+    engine.dispose()
+
+
+def test_observed_live_evidence_is_discounted_and_demo_is_not_verified(tmp_path: Path) -> None:
+    """Observed claims get partial credit; seeded demo evidence remains explicitly demo."""
+    now = datetime.now(timezone.utc)
+    company = Company(
+        id="cmp_observed_live",
+        name="Observed Example Ltd",
+        country="India",
+        industry="B2B SaaS",
+        employee_min=200,
+        employee_max=500,
+        employee_range_label="200-500 employees",
+        is_demo=False,
+    )
+    observations = [
+        Evidence(
+            id=f"ev_{claim}",
+            entity_type="company",
+            entity_id=company.id,
+            company_id=company.id,
+            claim_field=claim,
+            observed_value=value,
+            source_url_or_id=f"https://example.test/{claim}",
+            source_name="Test source",
+            retrieved_at=now,
+            evidence_type="observed_fact",
+            status="observed",
+            is_demo=False,
+        )
+        for claim, value in (
+            ("employee_range", "200-500 employees"),
+            ("location", "India"),
+            ("industry", "B2B SaaS"),
+        )
+    ]
+
+    score = calculate_icp_score(company, [], observations)
+    assert score.total_score == 56.0
+    assert all("observed" in factor.status for factor in score.factors[:3])
+    assert next(f for f in score.factors if f.factor == "signal").awarded_points == 0
+
+    demo_engine, demo_factory = _setup_seeded_db(tmp_path)
+    with demo_factory() as db:
+        demo_company = db.get(Company, "cmp_demo_001")
+        assert demo_company is not None
+        demo_score = calculate_icp_score(
+            demo_company, demo_company.signals, demo_company.evidence_records
+        )
+        assert all(e.status != "verified" for e in demo_company.evidence_records)
+        assert demo_company.is_demo is True
+        assert "demo" in next(f for f in demo_score.factors if f.factor == "employee_range").status
+    demo_engine.dispose()
+
+
+def test_research_result_score_matches_persisted_and_entity_score(tmp_path: Path) -> None:
+    """Verify a research result score, stored Score row, and score API stay identical."""
+    engine, session_factory = _setup_seeded_db(tmp_path)
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        demo_mode=True,
+        data_provider="demo",
+        llm_provider="none",
+        llm_api_key="",
+    )
+
+    def override_get_db():
+        db = session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+    job = client.post(
+        "/api/research",
+        json={"prompt": "Find B2B SaaS companies in India with 100-1000 employees", "max_companies": 10},
+    ).json()
+    result_payload = client.get(
+        f"/api/research/{job['id']}/results?page=1&page_size=20"
+    ).json()
+
+    assert result_payload["items"]
+    for item in result_payload["items"]:
+        score_row = client.get(f"/api/entities/{item['id']}/score").json()
+        assert item["icp_score"] == score_row["total_score"]
+        assert item["score_formula_version"] == score_row["formula_version"] == "v1.1"
+        assert item["icp_score"] == pytest.approx(
+            sum(factor["awarded_points"] for factor in score_row["factors"])
+        )
+
+    with session_factory() as db:
+        stored = db.scalar(select(Score).where(Score.research_job_id == job["id"]))
+        assert stored is not None
+        assert stored.total_score == result_payload["items"][0]["icp_score"]
+        assert len(stored.factor_breakdown_json) == 4
 
     engine.dispose()
 
@@ -196,7 +298,7 @@ def test_configurable_weights_and_score_api_contract(tmp_path: Path) -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["is_derived"] is True
-    assert data["formula_version"] == "v1.0"
+    assert data["formula_version"] == "v1.1"
     assert len(data["factors"]) == 4
     assert len(data["signals"]) == 2
     assert {s["polarity"] for s in data["signals"]} == {"positive", "negative"}

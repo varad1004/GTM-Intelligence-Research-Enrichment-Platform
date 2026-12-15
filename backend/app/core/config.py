@@ -1,6 +1,7 @@
 """Application configuration loaded from environment variables."""
 
 from functools import lru_cache
+import os
 from pathlib import Path
 from typing import List
 
@@ -15,14 +16,14 @@ class Settings(BaseSettings):
     """Typed runtime settings with safe defaults for local demo execution."""
 
     app_name: str = Field(default="Outmate GTM Research Workspace")
-    app_env: str = Field(default="development")
+    app_env: str = Field(default="production")
     app_version: str = Field(default="0.1.0")
 
     database_url: str = Field(default="sqlite:///./outmate_dev.db")
     cors_origins: str = Field(default="http://localhost:5173,http://127.0.0.1:5173")
 
-    demo_mode: bool = Field(default=True)
-    data_provider: str = Field(default="demo")
+    demo_mode: bool = Field(default=False)
+    data_provider: str = Field(default="live")
     llm_provider: str = Field(default="none")
     llm_api_key: str = Field(default="")
     llm_model: str = Field(default="gpt-4o-mini")
@@ -90,4 +91,8 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Return cached settings instance."""
+    is_render = os.environ.get("RENDER", "").strip().lower() in {"1", "true", "yes"}
+    is_production = os.environ.get("APP_ENV", "").strip().lower() == "production"
+    if is_render or is_production:
+        return Settings(_env_file=None)
     return Settings()

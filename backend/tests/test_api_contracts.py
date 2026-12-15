@@ -169,7 +169,7 @@ def test_entity_evidence_and_score_endpoints(api_client: TestClient) -> None:
     score_resp = api_client.get("/api/entities/cmp_demo_001/score")
     assert score_resp.status_code == 200
     score_data = score_resp.json()
-    assert score_data["formula_version"] == "v1.0"
+    assert score_data["formula_version"] == "v1.1"
     assert score_data["total_score"] == pytest.approx(
         sum(f["awarded_points"] for f in score_data["factors"])
     )

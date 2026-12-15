@@ -52,18 +52,18 @@ from app.services.normalization_service import (
 from app.tools.base import ToolRegistry
 from app.tools.provider_factory import get_data_provider
 from app.tools.executor import PlanExecutor
+from app.services.scoring_service import (
+    DEFAULT_SCORING_CONFIG,
+    calculate_icp_score,
+    persist_company_score,
+)
 
 ALLOWED_ENRICHMENT_OPERATIONS: dict[str, str] = {
     "find_decision_maker": "Find CEO / Decision-Maker",
     "verify_company_profile": "Verify Company Profile & Headcount",
 }
 
-DEFAULT_WEIGHTS: dict[str, float] = {
-    "employee_range": 30.0,
-    "geography": 25.0,
-    "industry": 25.0,
-    "signal": 20.0,
-}
+DEFAULT_WEIGHTS: dict[str, float] = dict(DEFAULT_SCORING_CONFIG.weights)
 
 
 def _new_id(prefix: str) -> str:
@@ -76,142 +76,14 @@ def compute_company_score_payload(
     evidence_items: list[Evidence],
     target_filters: ResearchPlanFilters | None = None,
 ) -> tuple[float, list[ScoreFactorOut], list[str]]:
-    """Compute baseline deterministic ICP fit score (formalized further in Phase 6)."""
-    filters = target_filters or ResearchPlanFilters(
-        geography=["India"],
-        industries=["B2B SaaS"],
-        employee_min=100,
-        employee_max=1000,
+    """Use the shared deterministic scoring service for all research scores."""
+    computed = calculate_icp_score(
+        company=company,
+        signals=signals,
+        evidence_items=evidence_items,
+        target_filters=target_filters,
     )
-    ev_ids = [e.id for e in evidence_items]
-    factors: list[ScoreFactorOut] = []
-
-    # 1. Employee-range fit (30)
-    emp_ev_ids = [e.id for e in evidence_items if e.claim_field == "employee_range"]
-    has_conflict = any(e.status == "conflicting" for e in evidence_items if e.claim_field == "employee_range")
-    if company.employee_min is None or company.employee_max is None:
-        emp_pts = 0.0
-        emp_status = "missing"
-        emp_rationale = "Employee count is unavailable (insufficient evidence); 0 points awarded."
-    elif has_conflict:
-        emp_pts = 15.0
-        emp_status = "conflicting"
-        emp_rationale = (
-            f"Conflicting headcount sources around {company.employee_range_label}; partial credit (15/30) awarded."
-        )
-    elif filters.employee_min is not None and filters.employee_max is not None:
-        overlaps = company.employee_max >= filters.employee_min and company.employee_min <= filters.employee_max
-        if company.employee_min >= filters.employee_min and company.employee_max <= filters.employee_max:
-            emp_pts = 30.0
-            emp_status = "matched"
-            emp_rationale = f"{company.employee_range_label} falls squarely within {filters.employee_min}-{filters.employee_max}."
-        elif overlaps:
-            emp_pts = 20.0
-            emp_status = "partial"
-            emp_rationale = f"{company.employee_range_label} partially overlaps {filters.employee_min}-{filters.employee_max}."
-        else:
-            emp_pts = 5.0
-            emp_status = "out_of_range"
-            emp_rationale = f"{company.employee_range_label} is outside target {filters.employee_min}-{filters.employee_max}."
-    else:
-        emp_pts = 20.0
-        emp_status = "neutral"
-        emp_rationale = f"Observed range {company.employee_range_label} (no strict employee filter specified)."
-
-    factors.append(
-        ScoreFactorOut(
-            factor="employee_range",
-            label="Employee-range fit",
-            awarded_points=emp_pts,
-            max_points=DEFAULT_WEIGHTS["employee_range"],
-            status=emp_status,
-            rationale=emp_rationale,
-            evidence_ids=emp_ev_ids,
-        )
-    )
-
-    # 2. Geography fit (25)
-    loc_ev_ids = [e.id for e in evidence_items if e.claim_field == "location"]
-    if not company.country:
-        geo_pts, geo_status = 0.0, "missing"
-        geo_rationale = "Location is missing; 0 points awarded."
-    elif not filters.geography or company.country in filters.geography:
-        geo_pts, geo_status = 25.0, "matched"
-        geo_rationale = f"Country '{company.country}' matches target geography."
-    else:
-        geo_pts, geo_status = 0.0, "mismatch"
-        geo_rationale = f"Country '{company.country}' does not match {', '.join(filters.geography)}."
-    factors.append(
-        ScoreFactorOut(
-            factor="geography",
-            label="Geography fit",
-            awarded_points=geo_pts,
-            max_points=DEFAULT_WEIGHTS["geography"],
-            status=geo_status,
-            rationale=geo_rationale,
-            evidence_ids=loc_ev_ids,
-        )
-    )
-
-    # 3. Industry fit (25)
-    ind_ev_ids = [e.id for e in evidence_items if e.claim_field == "industry"]
-    if not company.industry:
-        ind_pts, ind_status = 0.0, "missing"
-        ind_rationale = "Industry is missing; 0 points awarded."
-    elif not filters.industries or company.industry in filters.industries or (
-        "B2B SaaS" in filters.industries and company.business_model == "B2B SaaS"
-    ):
-        exact = not filters.industries or company.industry in filters.industries
-        ind_pts = 25.0 if exact else 15.0
-        ind_status = "matched" if exact else "partial"
-        ind_rationale = (
-            f"Industry '{company.industry}' matches target category."
-            if exact
-            else f"Business model '{company.business_model}' partially matches B2B SaaS."
-        )
-    else:
-        ind_pts, ind_status = 0.0, "mismatch"
-        ind_rationale = f"Industry '{company.industry}' is outside {', '.join(filters.industries)}."
-    factors.append(
-        ScoreFactorOut(
-            factor="industry",
-            label="Industry fit",
-            awarded_points=ind_pts,
-            max_points=DEFAULT_WEIGHTS["industry"],
-            status=ind_status,
-            rationale=ind_rationale,
-            evidence_ids=ind_ev_ids,
-        )
-    )
-
-    # 4. Signal fit (20)
-    if not signals:
-        sig_pts, sig_status = 5.0, "missing"
-        sig_rationale = "No GTM signals observed; neutral baseline (5/20) awarded."
-    else:
-        pos = sum(s.strength for s in signals if s.polarity == "positive")
-        neg = sum(s.strength for s in signals if s.polarity == "negative")
-        net = max(0.0, min(1.0, 0.5 + (pos - neg) * 0.35))
-        sig_pts = round(net * DEFAULT_WEIGHTS["signal"], 1)
-        sig_status = "positive" if pos > neg else ("negative" if neg > pos else "mixed")
-        sig_rationale = (
-            f"Computed deterministically from {len(signals)} signal(s): "
-            f"positive sum={pos:.2f}, negative sum={neg:.2f}."
-        )
-    factors.append(
-        ScoreFactorOut(
-            factor="signal",
-            label="Relevant signal fit",
-            awarded_points=sig_pts,
-            max_points=DEFAULT_WEIGHTS["signal"],
-            status=sig_status,
-            rationale=sig_rationale,
-            evidence_ids=[s.evidence_id for s in signals if s.evidence_id],
-        )
-    )
-
-    total = round(sum(f.awarded_points for f in factors), 1)
-    return total, factors, ev_ids
+    return computed.total_score, computed.factors, computed.evidence_refs
 
 
 def _job_to_response(job: ResearchJob) -> ResearchJobResponse:
@@ -278,7 +150,7 @@ def create_research_job(
             ),
         )
     except LLMClientError as exc:
-        safe_msg = "Structured planner validation failed; no tools or external commands were executed."
+        safe_msg = f"LLM provider request failed ({exc.category}); no research tools were executed."
         job = ResearchJob(
             id=job_id,
             prompt_text=payload.prompt,
@@ -428,23 +300,11 @@ def create_research_job(
         comp = company_map.get(cid)
         if comp is None:
             continue
-        total, factors, ev_refs = compute_company_score_payload(
-            comp, comp.signals, comp.evidence_records, plan.filters
-        )
-        db.add(
-            Score(
-                id=_new_id("scr"),
-                company_id=comp.id,
-                research_job_id=job.id,
-                score_type="icp_fit",
-                total_score=total,
-                formula_version="v1.0",
-                factor_breakdown_json=[f.model_dump() for f in factors],
-                weights_json=DEFAULT_WEIGHTS,
-                evidence_refs_json=ev_refs,
-                is_demo=comp.is_demo,
-                generated_at=utc_now(),
-            )
+        persist_company_score(
+            db,
+            company=comp,
+            research_job_id=job.id,
+            target_filters=plan.filters,
         )
 
     finished_at = utc_now()
@@ -563,7 +423,7 @@ def build_company_result_items(
                 grounded_claims=grounded_claims,
                 fit_rationale=fit_rationale,
                 is_demo=c.is_demo,
-                demo_label=c.demo_label or "DEMO_CORPUS",
+                demo_label=(c.demo_label or "DEMO_CORPUS") if c.is_demo else "",
             )
         )
     return job, items
@@ -652,7 +512,7 @@ def get_entity_score(db: Session, entity_id: str) -> EntityScoreResponse:
         entity_name=company.name,
         score_type="icp_fit",
         total_score=total,
-        formula_version="v1.0",
+        formula_version=DEFAULT_SCORING_CONFIG.formula_version,
         weights=DEFAULT_WEIGHTS,
         factors=factors,
         evidence_refs=ev_refs,

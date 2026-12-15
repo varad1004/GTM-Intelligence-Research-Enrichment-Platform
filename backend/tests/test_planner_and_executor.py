@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy.orm import sessionmaker
 
-from app.ai.llm_client import BaseLLMClient, MalformedLLMOutputError
+from app.ai.llm_client import BaseLLMClient, LLMClientError, MalformedLLMOutputError
 from app.ai.planner import ResearchPlanner, StrictResearchPlan
 from app.core.config import Settings, get_settings
 from app.database.seed import seed_demo_data
@@ -149,6 +149,29 @@ def test_malformed_llm_output_is_rejected_or_safely_falls_back() -> None:
     assert recovered.status == "ready"
     assert recovered.planner_mode == "demo_fallback_after_llm_error"
     assert recovered.operations == ["account_search", "person_discovery", "evidence_fetch"]
+
+
+def test_gemini_provider_error_is_not_silently_replaced_by_deterministic_plan() -> None:
+    class FailingLLMClient(BaseLLMClient):
+        def generate_plan_json(self, *, prompt, max_companies, allowed_operations):
+            raise LLMClientError("authentication_error", "Provider rejected authentication.")
+
+    settings = Settings(
+        demo_mode=False,
+        data_provider="demo",
+        llm_provider="gemini",
+        llm_api_key="configured-test-key",
+    )
+    planner = ResearchPlanner(settings=settings, llm_client=FailingLLMClient())
+
+    with pytest.raises(LLMClientError) as exc:
+        planner.build_plan(
+            "Find B2B SaaS companies in India",
+            5,
+            allow_fallback_on_llm_error=False,
+        )
+
+    assert exc.value.category == "authentication_error"
 
 
 def test_valid_llm_plan_is_bounded_and_validated() -> None:

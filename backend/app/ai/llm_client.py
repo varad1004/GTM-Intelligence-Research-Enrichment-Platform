@@ -6,11 +6,13 @@ import json
 import re
 import time
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import Any
 
 import httpx
 
 from app.core.config import Settings
+from app.core.provider_status import mark_initialized, mark_test_result
 
 
 class LLMClientError(Exception):
@@ -57,6 +59,22 @@ class DemoLLMClient(BaseLLMClient):
         raise RuntimeError("DemoLLMClient does not call an external LLM; planner handles demo mode directly.")
 
 
+class UnavailableLLMClient(BaseLLMClient):
+    """Explicit failure client used outside demo mode when an LLM is not configured."""
+
+    def generate_plan_json(
+        self,
+        *,
+        prompt: str,
+        max_companies: int,
+        allowed_operations: list[str],
+    ) -> str:
+        raise LLMClientError(
+            "llm_not_configured",
+            "A non-demo LLM provider and LLM_API_KEY must be configured.",
+        )
+
+
 class HttpLLMClient(BaseLLMClient):
     """Bounded HTTP LLM client supporting OpenAI-compatible and Gemini endpoints."""
 
@@ -68,12 +86,20 @@ class HttpLLMClient(BaseLLMClient):
         model: str,
         timeout_seconds: float = 12.0,
         max_retries: int = 2,
+        http_client: httpx.Client | None = None,
     ) -> None:
         self.provider = provider.lower().strip()
         self.api_key = api_key
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
+        self._http_client = http_client
+        if self.provider == "gemini":
+            mark_initialized("gemini", configured=bool(self.api_key.strip()))
+
+    def _client_context(self):
+        """Use injected HTTP transport for tests or own a bounded client in production."""
+        return nullcontext(self._http_client) if self._http_client is not None else httpx.Client(timeout=self.timeout_seconds)
 
     def _build_system_prompt(self, max_companies: int, allowed_operations: list[str]) -> str:
         return (
@@ -107,7 +133,8 @@ class HttpLLMClient(BaseLLMClient):
                     {"role": "user", "content": prompt},
                 ],
             }
-            with httpx.Client(timeout=self.timeout_seconds) as client:
+            with self._client_context() as client:
+                assert client is not None
                 resp = client.post(url, headers=headers, json=body)
             self._check_http_status(resp)
             data = resp.json()
@@ -126,7 +153,8 @@ class HttpLLMClient(BaseLLMClient):
                     "responseMimeType": "application/json",
                 },
             }
-            with httpx.Client(timeout=self.timeout_seconds) as client:
+            with self._client_context() as client:
+                assert client is not None
                 configured_model = self._normalize_gemini_model_name(self.model)
                 data, suggested_model = self._request_gemini_generate_content(
                     client=client,
@@ -165,7 +193,13 @@ class HttpLLMClient(BaseLLMClient):
 
     def _check_http_status(self, resp: httpx.Response) -> None:
         if resp.status_code == 429:
+            if "quota" in resp.text.lower() or "resource_exhausted" in resp.text.lower():
+                raise LLMClientError("quota_exceeded", "Gemini quota is exhausted or unavailable (HTTP 429).")
             raise TransientLLMError("rate_limit", "LLM provider rate limit exceeded (HTTP 429).")
+        if resp.status_code in {401, 403}:
+            raise LLMClientError("authentication_error", f"LLM provider rejected authentication (HTTP {resp.status_code}).")
+        if resp.status_code == 408:
+            raise TransientLLMError("timeout", "LLM provider request timed out (HTTP 408).")
         if resp.status_code in {500, 502, 503, 504}:
             raise TransientLLMError("provider_unavailable", f"LLM provider transient HTTP {resp.status_code}.")
         if resp.status_code >= 400:
@@ -361,12 +395,18 @@ class HttpLLMClient(BaseLLMClient):
             try:
                 raw = self._request_once(prompt, max_companies, allowed_operations)
                 parsed = self._extract_json_object(raw)
+                if self.provider == "gemini":
+                    mark_test_result("gemini", succeeded=True)
                 # Return canonical object JSON to guarantee downstream strict parser compatibility.
                 return json.dumps(parsed)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_error = TransientLLMError("timeout", f"LLM request timed out or network failed: {type(exc).__name__}")
             except TransientLLMError as exc:
                 last_error = exc
+            except LLMClientError as exc:
+                if self.provider == "gemini":
+                    mark_test_result("gemini", succeeded=False, error_category=exc.category)
+                raise
             except (KeyError, IndexError, TypeError) as exc:
                 raise MalformedLLMOutputError(
                     "malformed_model_output",
@@ -377,13 +417,22 @@ class HttpLLMClient(BaseLLMClient):
                 time.sleep(0.2 * (attempt + 1))
 
         assert last_error is not None
+        if self.provider == "gemini":
+            mark_test_result("gemini", succeeded=False, error_category=last_error.category)
         raise last_error
 
 
 def get_llm_client(settings: Settings) -> BaseLLMClient:
-    """Return configured LLM client or DemoLLMClient when demo mode / no key."""
-    if settings.effective_demo_mode or settings.demo_mode or not settings.is_llm_configured:
+    """Return configured LLM client independently of the selected research data source."""
+    gemini_selected = settings.llm_provider.strip().lower() == "gemini"
+    mark_initialized(
+        "gemini",
+        configured=gemini_selected and settings.is_llm_configured and not settings.demo_mode,
+    )
+    if settings.demo_mode:
         return DemoLLMClient()
+    if not settings.is_llm_configured:
+        return UnavailableLLMClient()
     return HttpLLMClient(
         provider=settings.llm_provider,
         api_key=settings.llm_api_key,
