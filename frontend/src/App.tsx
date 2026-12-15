@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  CheckCircle2,
   Download,
   FileSearch,
   Play,
@@ -259,29 +258,11 @@ export function App() {
           </button>
           {health ? (
             <>
-            <span className={`badge ${health.llm_last_test_succeeded ? 'badge-ok' : 'badge-warn'}`}>
+            <span className={`badge ${health.llm_provider === 'demo-fallback' ? 'badge-warn' : 'badge-ok'}`}>
               <Sparkles size={13} />
               {health.llm_provider === 'demo-fallback'
-                ? 'Deterministic fallback'
-                : health.llm_last_test_succeeded
-                  ? `${health.llm_provider} tested`
-                  : health.llm_initialized
-                    ? `${health.llm_provider} ready · untested`
-                    : health.llm_configured
-                      ? `${health.llm_provider} configured · unavailable`
-                      : 'LLM not configured'}
-            </span>
-            <span className={`badge ${health.tavily_last_test_succeeded ? 'badge-info' : 'badge-muted'}`}>
-              <CheckCircle2 size={13} />
-              {health.data_provider === 'demo'
-                ? 'Demo data selected'
-                : health.tavily_last_test_succeeded
-                  ? 'Live data · Tavily tested'
-                  : health.tavily_initialized
-                    ? 'Tavily ready · untested'
-                    : health.tavily_configured
-                      ? 'Tavily configured · untested'
-                      : 'Tavily key required'}
+                ? 'demo_fallback'
+                : health.llm_provider.toLowerCase()}
             </span>
             </>
           ) : (
@@ -322,13 +303,15 @@ export function App() {
               <div className="kv-box">
                 <div className="kv-k">Data Provider</div>
                 <div className="kv-v">
-                  Default: {health.data_provider === 'live' ? 'Live · Tavily' : 'Demo Corpus'} · Tavily key: {health.tavily_configured ? 'configured' : 'not configured'} · Client: {health.tavily_initialized ? 'initialized' : 'not initialized'} · Last request: {health.tavily_tested ? health.tavily_last_test_succeeded ? 'succeeded' : `failed (${health.tavily_last_error_category ?? 'provider error'})` : 'not tested'}
+                  Default: {health.data_provider === 'live' ? 'Live Data (Tavily)' : 'Demo Data'}
                 </div>
               </div>
               <div className="kv-box">
                 <div className="kv-k">Planner Provider</div>
                 <div className="kv-v">
-                  {health.llm_provider} · configured: {health.llm_configured ? 'yes' : 'no'} · client: {health.llm_initialized ? 'initialized' : 'not initialized'} · Last request: {health.llm_tested ? health.llm_last_test_succeeded ? 'succeeded' : `failed (${health.llm_last_error_category ?? 'provider error'})` : 'not tested'}
+                  {health.llm_provider === 'demo-fallback'
+                    ? 'demo_fallback'
+                    : health.llm_provider.toLowerCase()}
                 </div>
               </div>
               <div className="kv-box">
